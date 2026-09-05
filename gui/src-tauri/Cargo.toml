@@ -32,3 +32,4 @@ path = "src/main.rs"
 [[bin]]
 name = "codeready-web"
 path = "src/web_server.rs"
+required-features = ["web-server"]
