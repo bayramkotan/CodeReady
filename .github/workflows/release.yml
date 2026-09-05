@@ -1,9 +1,5 @@
 name: Release
 
-# Builds native CodeReady GUI installers for Windows, Linux and macOS,
-# then publishes them to a GitHub Release.
-# Trigger: push a version tag (e.g. v2.3.5), or run manually (workflow_dispatch).
-
 on:
   push:
     tags:
@@ -14,7 +10,31 @@ permissions:
   contents: write
 
 jobs:
+  create-release:
+    runs-on: ubuntu-22.04
+    outputs:
+      release_id: ${{ steps.create.outputs.result }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create draft release (once)
+        id: create
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tag = context.ref.replace('refs/tags/', '');
+            const { data } = await github.rest.repos.createRelease({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              tag_name: tag,
+              name: `CodeReady ${tag}`,
+              body: 'Native CodeReady GUI installers. Assets: .msi/.exe (Windows), .AppImage/.deb (Linux), .dmg (macOS).',
+              draft: true,
+              prerelease: false
+            });
+            return data.id;
+
   build:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
@@ -31,8 +51,7 @@ jobs:
     runs-on: ${{ matrix.platform }}
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -68,15 +87,11 @@ jobs:
         working-directory: ./gui
         run: npx tauri icon src-tauri/icons_src/icon.png
 
-      - name: Build and publish release
+      - name: Build and upload to existing release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: ./gui
-          tagName: ${{ github.ref_name }}
-          releaseName: 'CodeReady ${{ github.ref_name }}'
-          releaseBody: 'Native CodeReady GUI installers. Assets: .msi/.exe (Windows), .AppImage/.deb (Linux), .dmg (macOS).'
-          releaseDraft: true
-          prerelease: false
+          releaseId: ${{ needs.create-release.outputs.release_id }}
           args: ${{ matrix.args }}
