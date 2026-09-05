@@ -38,3 +38,4 @@ venv/
 # Nix
 .nix-profile
 gui/src-tauri/gen/
+codeready_todo.md
