@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "codeready-gui"
-version = "2.1.0"
+version = "2.3.4"
 dependencies = [
  "actix-cors",
  "actix-files",

@@ -8,7 +8,7 @@ mod scanner;
 
 use definitions::get_all_packages;
 use scanner::{scan_system_sync, run_install, get_os, InstallRequest};
-use tauri::Manager;
+use tauri::Emitter;
 
 // ─── Tauri Commands ──────────────────────────────────────────────
 
