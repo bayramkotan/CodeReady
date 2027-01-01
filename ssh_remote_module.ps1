@@ -1,372 +1,122 @@
-# ============================================================================
-# CodeReady v2.2 — SSH Remote Execution Module (PowerShell)
-# Add these functions to codeready.ps1
-# ============================================================================
+# ================================================================
+# CodeReady - managing Linux and macOS machines over SSH (Windows side)
+# ================================================================
+# Dot-sourced by codeready.ps1, not standalone. Uses the ssh.exe and scp.exe
+# that come with Windows 10 and 11. The other machine runs its own copy of
+# codeready.sh, which is deleted there afterwards.
+# ================================================================
 
-# --- Remote Configuration ---
 $script:RemoteMode = $false
-$script:RemoteHost = ""
-$script:RemoteUser = ""
-$script:RemotePort = 22
-$script:RemoteKey = ""
-$script:RemoteAuth = "key"  # key | agent | password
+$script:Remote = @{ host = ""; user = ""; port = 22; key = ""; auth = "key"; jump = ""; strict = $false }
 
-# --- Target Selection --------------------------------------------------------
-function Select-Target {
-    Write-Host ""
-    Write-Host "  === Target Machine ===" -ForegroundColor Cyan
-    Write-Host "    1) This machine (localhost)" -ForegroundColor Green -NoNewline
-    Write-Host " <- default" -ForegroundColor DarkGray
-    Write-Host "    2) Remote machine (SSH)" -ForegroundColor Green
-    Write-Host ""
-    $choice = Read-Host "  Select target [1]"
-    if ([string]::IsNullOrWhiteSpace($choice)) { $choice = "1" }
-
-    switch ($choice) {
-        "1" {
-            $script:RemoteMode = $false
-            Write-Host "  [OK] Target: localhost" -ForegroundColor Green
-        }
-        "2" {
-            $script:RemoteMode = $true
-            Configure-Remote
-        }
-        default {
-            $script:RemoteMode = $false
-            Write-Host "  [OK] Target: localhost" -ForegroundColor Green
-        }
-    }
+function Get-HostsFile { return Join-Path (Join-Path $HOME ".codeready") "remote-hosts.json" }     # shared with the GUI
+function Get-SavedHosts {
+    $f = Get-HostsFile
+    if (-not (Test-Path $f)) { return @() }
+    try { return @([IO.File]::ReadAllText($f, [Text.Encoding]::UTF8) | ConvertFrom-Json | ForEach-Object { $_ }) } catch { return @() }
+}
+function Set-SavedHosts($list) {
+    $f = Get-HostsFile
+    New-Item -ItemType Directory -Force (Split-Path $f) | Out-Null
+    # Always a list, also with one machine in it, and without a byte order mark
+    $json = "[" + ((@($list) | ForEach-Object { $_ | ConvertTo-Json -Depth 3 -Compress }) -join ",`n") + "]"
+    [IO.File]::WriteAllText($f, $json, (New-Object Text.UTF8Encoding($false)))
 }
 
-# --- Remote Configuration Wizard ---------------------------------------------
-function Configure-Remote {
-    Write-Host ""
-    Write-Host "  === Remote SSH Configuration ===" -ForegroundColor Cyan
-    Write-Host ""
-
-    # Check for saved hosts
-    $configDir = Join-Path $env:USERPROFILE ".codeready"
-    $hostsFile = Join-Path $configDir "remote-hosts.json"
-
-    if (Test-Path $hostsFile) {
-        try {
-            $savedHosts = Get-Content $hostsFile -Raw | ConvertFrom-Json
-            if ($savedHosts.Count -gt 0) {
-                Write-Host "  Saved hosts:" -ForegroundColor Yellow
-                for ($i = 0; $i -lt $savedHosts.Count; $i++) {
-                    $h = $savedHosts[$i]
-                    $label = if ($h.label) { $h.label } else { $h.host }
-                    $port = if ($h.port) { $h.port } else { 22 }
-                    Write-Host "    $($i+1)) $label ($($h.user)@$($h.host):$port)" -ForegroundColor White
-                }
-                Write-Host "    $($savedHosts.Count + 1)) New connection" -ForegroundColor White
-                Write-Host ""
-
-                $hostChoice = Read-Host "  Select host"
-                $idx = 0
-                if ([int]::TryParse($hostChoice, [ref]$idx) -and $idx -ge 1 -and $idx -le $savedHosts.Count) {
-                    $h = $savedHosts[$idx - 1]
-                    $script:RemoteHost = $h.host
-                    $script:RemoteUser = $h.user
-                    $script:RemotePort = if ($h.port) { $h.port } else { 22 }
-                    $script:RemoteKey = if ($h.key) { $h.key } else { "" }
-                    Write-Host "  [OK] Loaded: $($script:RemoteUser)@$($script:RemoteHost):$($script:RemotePort)" -ForegroundColor Green
-                    Test-RemoteConnection
-                    return
-                }
-            }
-        } catch {
-            # Invalid JSON, continue to new connection
-        }
-    }
-
-    # New connection
-    $script:RemoteHost = Read-Host "  Hostname or IP"
-    if ([string]::IsNullOrWhiteSpace($script:RemoteHost)) {
-        Write-Host "  [ERR] No hostname provided, falling back to localhost" -ForegroundColor Red
-        $script:RemoteMode = $false
-        return
-    }
-
-    $userInput = Read-Host "  Username [$env:USERNAME]"
-    $script:RemoteUser = if ([string]::IsNullOrWhiteSpace($userInput)) { $env:USERNAME } else { $userInput }
-
-    $portInput = Read-Host "  Port [22]"
-    $script:RemotePort = if ([string]::IsNullOrWhiteSpace($portInput)) { 22 } else { [int]$portInput }
-
-    Write-Host ""
-    Write-Host "  Authentication:" -ForegroundColor Cyan
-    Write-Host "    1) SSH key (default)" -ForegroundColor White
-    Write-Host "    2) SSH agent" -ForegroundColor White
-    Write-Host "    3) Password" -ForegroundColor White
-    $authChoice = Read-Host "  Auth method [1]"
-    if ([string]::IsNullOrWhiteSpace($authChoice)) { $authChoice = "1" }
-
-    switch ($authChoice) {
-        "1" {
-            $defaultKey = Join-Path $env:USERPROFILE ".ssh\id_ed25519"
-            if (!(Test-Path $defaultKey)) {
-                $defaultKey = Join-Path $env:USERPROFILE ".ssh\id_rsa"
-            }
-            $keyInput = Read-Host "  Key path [$defaultKey]"
-            $script:RemoteKey = if ([string]::IsNullOrWhiteSpace($keyInput)) { $defaultKey } else { $keyInput }
-            if (!(Test-Path $script:RemoteKey)) {
-                Write-Host "  [ERR] Key file not found: $($script:RemoteKey)" -ForegroundColor Red
-                $script:RemoteMode = $false
-                return
-            }
-            $script:RemoteAuth = "key"
-        }
-        "2" {
-            $script:RemoteAuth = "agent"
-        }
-        "3" {
-            $script:RemoteAuth = "password"
-            # Password will be prompted by ssh.exe interactively
-        }
-    }
-
-    if (Test-RemoteConnection) {
-        $saveAns = Read-Host "  Save this host for future use? [Y/n]"
-        if ([string]::IsNullOrWhiteSpace($saveAns) -or $saveAns -match "^[Yy]$") {
-            $label = Read-Host "  Label (e.g. 'dev-server')"
-            Save-RemoteHost -Label $label
-        }
-    }
+function Test-RemoteSettings {
+    $r = $script:Remote
+    # A host called "-oProxyCommand=..." would be read by ssh as an option
+    if ($r.host -notmatch '^[A-Za-z0-9_.:%][A-Za-z0-9_.:%-]*$') { Write-Fail "`"$($r.host)`" is not a host name."; return $false }
+    if ($r.user -and $r.user -notmatch '^[A-Za-z0-9_.][A-Za-z0-9_.-]*$') { Write-Fail "`"$($r.user)`" is not a user name."; return $false }
+    if ($r.jump -and $r.jump -notmatch '^[A-Za-z0-9_.][A-Za-z0-9_.@:,%-]*$') { Write-Fail "`"$($r.jump)`" is not a jump host."; return $false }
+    $port = 0
+    if (-not [int]::TryParse("$($r.port)", [ref]$port) -or $port -lt 1 -or $port -gt 65535) { Write-Fail "`"$($r.port)`" is not a port."; return $false }
+    if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { Write-Fail "The ssh program is missing. Settings > Apps > Optional features > OpenSSH Client."; return $false }
+    return $true
 }
 
-# --- Build SSH Command -------------------------------------------------------
-function Get-SshCommand {
-    param([string]$Command)
-
-    # Windows 10+ has built-in ssh.exe (OpenSSH)
-    $sshExe = "ssh"
-    if (!(Get-Command ssh -ErrorAction SilentlyContinue)) {
-        # Fallback to plink (PuTTY)
-        if (Get-Command plink -ErrorAction SilentlyContinue) {
-            $sshExe = "plink"
-        } else {
-            Write-Host "  [ERR] No SSH client found. Install OpenSSH or PuTTY." -ForegroundColor Red
-            return $null
-        }
-    }
-
-    $args = @(
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "ConnectTimeout=10",
-        "-p", $script:RemotePort
-    )
-
-    if ($script:RemoteAuth -eq "key" -and $script:RemoteKey) {
-        $args += @("-i", $script:RemoteKey)
-    }
-
-    $target = "$($script:RemoteUser)@$($script:RemoteHost)"
-
-    return @{
-        Exe = $sshExe
-        Args = $args + @($target, $Command)
-        Target = $target
-    }
+function Get-SshOptions($portFlag) {
+    $r = $script:Remote
+    $o = @("-o", "ConnectTimeout=12", "-o", "ServerAliveInterval=30", "-o", ("StrictHostKeyChecking=" + $(if ($r.strict) { "yes" } else { "accept-new" })), $portFlag, "$($r.port)")
+    if ($r.jump) { $o += @("-J", $r.jump) }
+    if ($r.auth -eq "key" -and $r.key) { $o += @("-i", $r.key.Replace("~", $HOME), "-o", "IdentitiesOnly=yes") }
+    if ($r.auth -eq "password") { $o += @("-o", "PubkeyAuthentication=no") }
+    return $o
 }
+function Get-RemoteTarget { if ($script:Remote.user) { return "$($script:Remote.user)@$($script:Remote.host)" } else { return $script:Remote.host } }
 
-# --- Test Remote Connection --------------------------------------------------
-function Test-RemoteConnection {
-    Write-Host "  [..] Testing SSH connection to $($script:RemoteUser)@$($script:RemoteHost):$($script:RemotePort)..." -ForegroundColor Cyan
-
-    $cmd = Get-SshCommand -Command "echo CodeReady-SSH-OK && uname -s"
-    if ($null -eq $cmd) { return $false }
-
+# Copies the scripts and runs codeready.sh over there. With a password, ssh
+# asks for it twice: once to copy and once to run.
+function Invoke-RemoteCodeReady($arguments, [switch]$Tty) {
+    if (-not (Test-RemoteSettings)) { return 2 }
+    $name = "codeready." + [guid]::NewGuid().ToString("N").Substring(0, 12)
+    $local = Join-Path ([IO.Path]::GetTempPath()) $name
+    New-Item -ItemType Directory $local | Out-Null
     try {
-        $result = & $cmd.Exe $cmd.Args 2>&1 | Out-String
-        if ($result -match "CodeReady-SSH-OK") {
-            Write-Host "  [OK] SSH connection successful" -ForegroundColor Green
-            if ($result -match "Linux|Darwin") {
-                $os = if ($result -match "Darwin") { "macOS" } else { "Linux" }
-                Write-Host "  [..] Remote OS: $os" -ForegroundColor Cyan
-            }
-            return $true
+        foreach ($f in "codeready.sh", "definitions.sh") {
+            $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $f), [Text.Encoding]::UTF8).Replace("`r`n", "`n")
+            [IO.File]::WriteAllText((Join-Path $local $f), $text, (New-Object Text.UTF8Encoding($false)))
         }
-    } catch {
-        # Connection failed
-    }
+        $opt = Get-SshOptions "-P"; $target = Get-RemoteTarget
+        & scp -q -r @opt $local "${target}:/tmp/" | Out-Null
+        if ($LASTEXITCODE -ne 0) { Write-Fail "Could not reach $target. Check the host name, the port, and your key or password."; return 1 }
+        $quoted = ($arguments | ForEach-Object { "'" + "$_".Replace("'", "") + "'" }) -join " "
+        $command = "sh -c 'b=bash; for x in /opt/homebrew/bin/bash /usr/local/bin/bash; do [ -x `$x ] && b=`$x && break; done; `$b /tmp/$name/codeready.sh `"`$@`"; r=`$?; rm -rf /tmp/$name; exit `$r' codeready $quoted"
+        # PowerShell before 7.3 drops inner double quotes unless they are escaped
+        if ($PSVersionTable.PSVersion -lt [version]"7.3") { $command = $command.Replace('"', '\"') }
+        $opt = Get-SshOptions "-p"; $flag = if ($Tty) { "-t" } else { "-T" }
+        & ssh $flag @opt $target $command | Out-Host
+        return $LASTEXITCODE
+    } finally { Remove-Item $local -Recurse -Force -ErrorAction SilentlyContinue }
+}
 
-    Write-Host "  [ERR] SSH connection failed. Check credentials." -ForegroundColor Red
+function Invoke-RemoteInteractive { Invoke-RemoteCodeReady @() -Tty | Out-Null }
+
+function Read-NewHost {
+    Write-SectionHeader "New machine"
+    $r = $script:Remote
+    $r.host = (Read-Host "  Host name or IP address").Trim(); if (-not $r.host) { return $false }
+    $u = Read-Host "  User name [$([Environment]::UserName)]"; $r.user = if ($u) { $u.Trim() } else { [Environment]::UserName }
+    $p = Read-Host "  Port [22]"; $r.port = if ($p) { $p.Trim() } else { 22 }
+    switch (Read-Host "  Sign in with 1 SSH key, 2 SSH agent, 3 password [1]") {
+        "2" { $r.auth = "agent" }
+        "3" { $r.auth = "password" }
+        default {
+            $r.auth = "key"; $k = Join-Path $HOME ".ssh/id_ed25519"; if (-not (Test-Path $k)) { $k = Join-Path $HOME ".ssh/id_rsa" }
+            $a = Read-Host "  Key file [$k]"; $r.key = if ($a) { $a.Trim('"', ' ') } else { $k }
+            if (-not (Test-Path $r.key.Replace("~", $HOME))) { Write-Fail "There is no key at $($r.key)"; return $false }
+        }
+    }
+    $r.jump = "$(Read-Host '  Jump host, if you need one (user@host)')".Trim()
+    if (-not (Test-RemoteSettings)) { return $false }
+    if (Read-Yes "Remember this machine? The password is never saved.") {
+        $n = Read-Host "  Name [$($r.host)]"
+        $entry = [ordered]@{ label = $(if ($n) { $n } else { $r.host }); host = $r.host; user = $r.user; port = [int]$r.port; key = $r.key; auth = $r.auth; jump = $r.jump; strict = [bool]$r.strict }
+        Set-SavedHosts (@(Get-SavedHosts | Where-Object { -not ($_.host -eq $r.host -and $_.user -eq $r.user -and "$($_.port)" -eq "$($r.port)") }) + [pscustomobject]$entry)
+        Write-Success "Saved"
+    }
+    return $true
+}
+
+function Select-Target {
     $script:RemoteMode = $false
-    return $false
-}
-
-# --- Save Remote Host --------------------------------------------------------
-function Save-RemoteHost {
-    param([string]$Label = "")
-
-    $configDir = Join-Path $env:USERPROFILE ".codeready"
-    $hostsFile = Join-Path $configDir "remote-hosts.json"
-
-    if (!(Test-Path $configDir)) { New-Item -ItemType Directory -Path $configDir -Force | Out-Null }
-
-    $hosts = @()
-    if (Test-Path $hostsFile) {
-        try {
-            $hosts = @(Get-Content $hostsFile -Raw | ConvertFrom-Json)
-        } catch { $hosts = @() }
-    }
-
-    # Remove duplicate
-    $hosts = @($hosts | Where-Object {
-        -not ($_.host -eq $script:RemoteHost -and $_.user -eq $script:RemoteUser -and $_.port -eq $script:RemotePort)
-    })
-
-    $newHost = @{
-        label = if ($Label) { $Label } else { $script:RemoteHost }
-        host  = $script:RemoteHost
-        user  = $script:RemoteUser
-        port  = $script:RemotePort
-        key   = $script:RemoteKey
-    }
-
-    $hosts += $newHost
-
-    $hosts | ConvertTo-Json -Depth 3 | Set-Content $hostsFile -Encoding UTF8
-
-    Write-Host "  [OK] Host saved: $($newHost.label)" -ForegroundColor Green
-}
-
-# --- Remote Bootstrap (copy codeready.sh to remote) -------------------------
-function Invoke-RemoteBootstrap {
-    Write-Host "  [..] Bootstrapping remote machine..." -ForegroundColor Cyan
-
-    # Create temp dir on remote
-    $cmd = Get-SshCommand -Command "mktemp -d /tmp/codeready.XXXXXX"
-    $remoteTmp = (& $cmd.Exe $cmd.Args 2>$null).Trim()
-
-    if ([string]::IsNullOrWhiteSpace($remoteTmp)) {
-        Write-Host "  [ERR] Failed to create temp dir on remote" -ForegroundColor Red
-        return $null
-    }
-
-    # Copy codeready.sh via scp
-    $scriptDir = Split-Path -Parent $PSCommandPath
-    $shScript = Join-Path $scriptDir "codeready.sh"
-
-    if (!(Test-Path $shScript)) {
-        Write-Host "  [ERR] codeready.sh not found at $shScript" -ForegroundColor Red
-        return $null
-    }
-
-    Write-Host "  [..] Copying codeready.sh to remote..." -ForegroundColor Cyan
-
-    $scpArgs = @(
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-P", $script:RemotePort
-    )
-    if ($script:RemoteAuth -eq "key" -and $script:RemoteKey) {
-        $scpArgs += @("-i", $script:RemoteKey)
-    }
-    $scpArgs += @($shScript, "$($script:RemoteUser)@$($script:RemoteHost):$remoteTmp/codeready.sh")
-
-    & scp $scpArgs 2>$null
-
-    # Make executable
-    $cmd = Get-SshCommand -Command "chmod +x $remoteTmp/codeready.sh"
-    & $cmd.Exe $cmd.Args 2>$null
-
-    Write-Host "  [OK] Bootstrap complete" -ForegroundColor Green
-    return $remoteTmp
-}
-
-# --- Remote Exec (live streaming) --------------------------------------------
-function Invoke-RemoteExec {
-    param([string]$Command)
-
-    $cmd = Get-SshCommand -Command $Command
-
-    # Stream output live
-    $process = Start-Process -FilePath $cmd.Exe -ArgumentList ($cmd.Args -join " ") `
-        -NoNewWindow -PassThru -Wait -RedirectStandardOutput "NUL"
-
-    # Actually, for live streaming we need a different approach
-    & $cmd.Exe $cmd.Args 2>&1 | ForEach-Object { Write-Host $_ }
-    return $LASTEXITCODE
-}
-
-# --- Remote Scan / Install / Profile ----------------------------------------
-function Invoke-RemoteScan {
-    $remoteTmp = Invoke-RemoteBootstrap
-    if ($null -eq $remoteTmp) { return }
-
+    $saved = @(Get-SavedHosts)
+    Write-SectionHeader "Which machine?"
+    Write-Host "    1 This one"
+    for ($i = 0; $i -lt $saved.Count; $i++) { Write-Host "    $($i + 2) $($saved[$i].label) " -NoNewline; Write-Host "$($saved[$i].user)@$($saved[$i].host)" -ForegroundColor DarkGray }
+    Write-Host "    n Another one, over SSH"
+    if ($saved.Count) { Write-Host "    d Forget a saved one" }
     Write-Host ""
-    Write-Host "  --- Remote Scan Output ---" -ForegroundColor DarkGray
-    Invoke-RemoteExec -Command "sudo bash $remoteTmp/codeready.sh --scan"
-    Write-Host "  --- End Remote Output ---" -ForegroundColor DarkGray
-
-    # Cleanup
-    $cmd = Get-SshCommand -Command "rm -rf $remoteTmp"
-    & $cmd.Exe $cmd.Args 2>$null
-}
-
-function Invoke-RemoteInstall {
-    param([string]$Items)
-
-    $remoteTmp = Invoke-RemoteBootstrap
-    if ($null -eq $remoteTmp) { return }
-
-    Write-Host ""
-    Write-Host "  --- Remote Install Output ---" -ForegroundColor DarkGray
-    Invoke-RemoteExec -Command "sudo bash $remoteTmp/codeready.sh --install '$Items'"
-    Write-Host "  --- End Remote Output ---" -ForegroundColor DarkGray
-
-    $cmd = Get-SshCommand -Command "rm -rf $remoteTmp"
-    & $cmd.Exe $cmd.Args 2>$null
-}
-
-function Invoke-RemoteProfile {
-    param([int]$ProfileNum)
-
-    $remoteTmp = Invoke-RemoteBootstrap
-    if ($null -eq $remoteTmp) { return }
-
-    Write-Host ""
-    Write-Host "  --- Remote Profile Output ---" -ForegroundColor DarkGray
-    Invoke-RemoteExec -Command "sudo bash $remoteTmp/codeready.sh --profile $ProfileNum"
-    Write-Host "  --- End Remote Output ---" -ForegroundColor DarkGray
-
-    $cmd = Get-SshCommand -Command "rm -rf $remoteTmp"
-    & $cmd.Exe $cmd.Args 2>$null
-}
-
-# --- Updated Banner ----------------------------------------------------------
-function Show-Banner {
-    Write-Host ""
-    Write-Host "  =====================================================" -ForegroundColor Cyan
-    Write-Host "   CodeReady -- Developer Environment Setup    v2.2.0" -ForegroundColor Green
-    Write-Host "  =====================================================" -ForegroundColor Cyan
-    if ($script:RemoteMode) {
-        Write-Host "   TARGET: $($script:RemoteUser)@$($script:RemoteHost):$($script:RemotePort)" -ForegroundColor Yellow
-        Write-Host "   Mode: SSH Remote" -ForegroundColor Yellow
-    } else {
-        Write-Host "   TARGET: localhost" -ForegroundColor Green
-        Write-Host "   Mode: Local" -ForegroundColor Green
+    $c = "$(Read-Host '  Choice [1]')".Trim(); $n = 0
+    if ($c -eq "n") { $script:RemoteMode = Read-NewHost }
+    elseif ($c -eq "d") {
+        if ([int]::TryParse((Read-Host "  Which number?"), [ref]$n) -and $n -ge 2 -and $n -le $saved.Count + 1) {
+            Set-SavedHosts @(for ($i = 0; $i -lt $saved.Count; $i++) { if ($i -ne $n - 2) { $saved[$i] } }); Write-Success "Forgotten"
+        }
+        Select-Target
     }
-    Write-Host "  =====================================================" -ForegroundColor Cyan
-    Write-Host ""
+    elseif ([int]::TryParse($c, [ref]$n) -and $n -ge 2 -and $n -le $saved.Count + 1) {
+        foreach ($k in "host", "user", "port", "key", "auth", "jump", "strict") { $v = $saved[$n - 2].$k; if ($null -ne $v) { $script:Remote[$k] = $v } }
+        $script:RemoteMode = $true
+    }
 }
-
-# --- CLI Parameter Support ---------------------------------------------------
-# Add to param() block at top of codeready.ps1:
-#
-# param(
-#     [string]$Remote = "",
-#     [string]$RemoteUser = "",
-#     [int]$RemotePort = 22,
-#     [string]$RemoteKey = "",
-#     [switch]$Scan,
-#     [string]$Install = "",
-#     [int]$Profile = 0,
-#     [switch]$LocalOnly
-# )
-#
-# Usage:
-#   .\codeready.ps1 -Remote "192.168.1.50" -RemoteUser "deploy" -Profile 5
-#   .\codeready.ps1 -Remote "myserver.com" -Scan
-#   .\codeready.ps1 -Remote "dev-box" -RemoteKey "~/.ssh/id_ed25519" -Install "python,nodejs"

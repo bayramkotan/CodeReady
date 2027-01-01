@@ -1,268 +1,270 @@
-import { useState, useEffect, useCallback, useRef } from "react";
-import { useI18n } from "./hooks/useI18n";
-import { useApi } from "./hooks/useApi";
-import TitleBar from "./components/TitleBar";
-import TerminalPanel from "./components/TerminalPanel";
-import ScanView from "./components/ScanView";
-import ProfilesView from "./components/ProfilesView";
-import "./styles/global.css";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { api, store } from "./api";
+import { firstLanguage, languages, translator } from "./i18n";
+import trDesc from "./desc.tr";
+import Checklist from "./Checklist";
+import Profiles from "./Profiles";
+import Compare from "./Compare";
+import Activity from "./Activity";
+import { MachineDialog, RemoveDialog, SecretDialog } from "./Dialogs";
+import { Chevron, Pencil, Plus } from "./icons";
 
-const TABS = ["scan", "languages", "ides", "frameworks", "tools", "profiles"];
+const HERE = "";                     // the id of this computer; others use their label
+
+/** Turns {go: "", python: "3.14"} into ["go", "python@3.14"]. */
+const specs = (picked, items, installed) =>
+  items.filter((i) => i.key in picked && i.installed === installed).map((i) => (picked[i.key] ? `${i.key}@${picked[i.key]}` : i.key));
 
 export default function App() {
-  const { lang, setLang, t } = useI18n("en");
-  const api = useApi();
-  const [activeTab, setActiveTab] = useState("scan");
-  const [scanResult, setScanResult] = useState(null);
-  const [profiles, setProfiles] = useState([]);
-  const [logs, setLogs] = useState([]);
-  const [progress, setProgress] = useState(null);
-  const [scanning, setScanning] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [target, setTarget] = useState({ type: "local" });
-  const [backendOnline, setBackendOnline] = useState(null);
-  const initRef = useRef(false);
+  const [lang, setLang] = useState(() => store.get("lang", firstLanguage()));
+  const [theme, setTheme] = useState(() => store.get("theme", "system"));
+  const t = useMemo(() => translator(lang), [lang]);
 
-  const addLog = useCallback((line) => {
-    setLogs((prev) => [...prev, line]);
-  }, []);
+  const [info, setInfo] = useState(null);
+  const [offline, setOffline] = useState(false);
+  const [hosts, setHosts] = useState([]);
+  const [current, setCurrent] = useState(HERE);
+  const [view, setView] = useState("software");       // software, profiles, compare
+  const [scans, setScans] = useState({});             // id -> {loading, error, data}
+  const [picked, setPicked] = useState({});           // id -> {key: version}
+  const [job, setJob] = useState(null);
+  const [dialog, setDialog] = useState(null);
+  const [notice, setNotice] = useState("");
+  const secrets = useRef({});                         // id -> {ssh, sudo}; memory only
+  const answer = useRef(null);
 
-  const clearLogs = useCallback(() => setLogs([]), []);
-
+  useEffect(() => { document.documentElement.lang = lang; store.set("lang", lang); }, [lang]);
   useEffect(() => {
-    const setup = async () => {
-      const unlisten = await api.listenEvent("scan-progress", (payload) => {
-        addLog(payload);
-      });
-      return unlisten;
-    };
-    const promise = setup();
-    return () => { promise.then((fn) => fn && fn()); };
-  }, [addLog, api]);
+    if (theme === "system") delete document.documentElement.dataset.theme; else document.documentElement.dataset.theme = theme;
+    store.set("theme", theme);
+  }, [theme]);
+  useEffect(() => { if (!notice) return; const id = setTimeout(() => setNotice(""), 6000); return () => clearTimeout(id); }, [notice]);
 
-  useEffect(() => {
-    const setup = async () => {
-      const unlisten = await api.listenEvent("install-progress", (payload) => {
-        const p = payload;
-        addLog(`${p.status === "done" ? "[+]" : p.status === "failed" ? "[-]" : "[>]"} ${p.message}`);
-        setProgress(p.percent);
-      });
-      return unlisten;
-    };
-    const promise = setup();
-    return () => { promise.then((fn) => fn && fn()); };
-  }, [addLog, api]);
+  const nameOf = useCallback((id) => id || t("thisComputer"), [t]);
+  const target = (id, list = hosts) => (id === HERE ? {} : { host: list.find((h) => h.label === id), secret: secrets.current[id]?.ssh || "" });
 
-  useEffect(() => {
-    if (initRef.current) return;
-    initRef.current = true;
-    checkBackend();
-  }, []);
+  /** Opens the password window and waits for it. null means cancelled. */
+  const askSecret = (props) => new Promise((resolve) => { answer.current = resolve; setDialog({ kind: "secret", ...props }); });
+  const closeSecret = (value) => { setDialog(null); answer.current?.(value); answer.current = null; };
 
-  const checkBackend = async () => {
+  const scan = useCallback(async (id, list = hosts) => {
+    const host = list.find((h) => h.label === id);
+    if (host?.auth === "password" && !secrets.current[id]?.ssh) {
+      const value = await askSecret({ mode: "ssh", machine: id, auth: "password" });
+      if (value === null) { setScans((s) => ({ ...s, [id]: { ...s[id], loading: false } })); return null; }
+      secrets.current[id] = { ...secrets.current[id], ssh: value };
+    }
+    setScans((s) => ({ ...s, [id]: { ...s[id], loading: true, error: "" } }));
     try {
-      await api.getOsInfo();
-      setBackendOnline(true);
-      addLog("[+] Backend connected");
-      api.getProfiles().then(setProfiles).catch(() => {});
-      handleScan(true);
-    } catch {
-      setBackendOnline(false);
-      addLog("[!] Backend not running — UI only mode");
-    }
-  };
-
-  const handleTargetChange = (newTarget) => {
-    setTarget(newTarget);
-    clearLogs();
-    setScanResult(null);
-    setProgress(null);
-
-    if (newTarget.type === "local") {
-      addLog("[~] Target: localhost");
-      if (backendOnline) handleScan(true);
-    } else {
-      const h = newTarget.host;
-      addLog(`[~] Target: ${h.user}@${h.host}:${h.port} (SSH)`);
-      addLog("[!] SSH remote requires Rust backend with ssh2 crate");
-    }
-  };
-
-  const handleScan = async (forceRun = false) => {
-    if (!forceRun && !backendOnline && !api.isTauri) {
-      addLog("[-] Cannot scan — backend not running");
-      return;
-    }
-    setScanning(true);
-    setProgress(0);
-    const prefix = target.type === "remote" ? `[${target.host?.label}] ` : "";
-    addLog(`${prefix}[~] Scanning system...`);
-    try {
-      const result = await api.scanSystem();
-      setScanResult(result);
-      setProgress(100);
-      addLog(`${prefix}[+] Scan complete. ${result.installed_count}/${result.total} installed.`);
+      const data = await api("scan", { target: target(id, list) });
+      setScans((s) => ({ ...s, [id]: { loading: false, error: "", data } }));
+      return data;
     } catch (e) {
-      addLog(`${prefix}[-] Scan error: ${e.message || e}`);
+      if (e.message === "offline") setOffline(true);
+      // a wrong password must be asked for again, a right one not
+      if (/sign-in refused/i.test(e.message) && secrets.current[id]) secrets.current[id].ssh = "";
+      setScans((s) => ({ ...s, [id]: { ...s[id], loading: false, error: e.message } }));
+      return null;
     }
-    setScanning(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hosts]);
+
+  useEffect(() => {
+    api("info").then((i) => { setInfo(i); setHosts(i.hosts); scan(HERE); })
+      .catch((e) => { setOffline(true); setNotice(e.message === "offline" ? "" : e.message); });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const open = (id, next = view === "compare" ? "software" : view) => {
+    setCurrent(id); setView(next);
+    if (!scans[id]?.data && !scans[id]?.loading) scan(id);
   };
 
-  const handleInstall = async (installItems) => {
-    if (!backendOnline && !api.isTauri) {
-      addLog("[-] Cannot install — backend not running");
-      return;
+  const pick = (id, key, on, version = "") => setPicked((p) => {
+    const mine = { ...p[id] };
+    if (on) mine[key] = version; else delete mine[key];
+    return { ...p, [id]: mine };
+  });
+  const pickMany = (id, keys) => setPicked((p) => ({ ...p, [id]: { ...p[id], ...Object.fromEntries(keys.map((k) => [k, p[id]?.[k] || ""])) } }));
+  const clear = () => setPicked({});
+
+  // ─── Running ──────────────────────────────────────────────────
+  const plan = useMemo(() => {
+    const out = { install: [], uninstall: [] };
+    for (const id of Object.keys(picked)) {
+      const items = scans[id]?.data?.items || [];
+      const add = specs(picked[id], items, false), gone = specs(picked[id], items, true);
+      if (add.length) out.install.push({ id, keys: add });
+      if (gone.length) out.uninstall.push({ id, keys: gone });
     }
+    return out;
+  }, [picked, scans]);
 
-    setInstalling(true);
-    const prefix = target.type === "remote" ? `[${target.host?.label}] ` : "";
-    const total = installItems.length;
-
-    for (let i = 0; i < total; i++) {
-      const { name, scope } = installItems[i];
-      const scopeLabel = scope === "local" ? " (local)" : " (global)";
-      const counter = `[${i + 1}/${total}]`;
-      addLog(`${prefix}${counter} [>] Installing ${name}${scopeLabel}...`);
-      setProgress(Math.round(((i) / total) * 100));
-
-      try {
-        const result = await api.smartInstall(name, scope);
-        addLog(`${prefix}${counter} [+] ${result}`);
-      } catch (e) {
-        addLog(`${prefix}${counter} [-] ${name}: ${e.message || e}`);
+  const run = async (action, steps) => {
+    setDialog(null);
+    // Ask for every password before the work starts, not in the middle of it
+    for (const { id } of steps) {
+      if (scans[id]?.data?.sudo === "password" && secrets.current[id]?.sudo === undefined) {
+        const value = await askSecret({ mode: "sudo", machine: nameOf(id) });
+        if (value === null) return;
+        secrets.current[id] = { ...secrets.current[id], sudo: value };
       }
     }
+    const names = {};
+    for (const { id } of steps) for (const i of scans[id]?.data?.items || []) names[i.key] = i.name;
+    const state = { action, total: steps.reduce((n, s) => n + s.keys.length, 0), names, results: [], lines: [], now: null, machine: steps[0].id, many: steps.length > 1, done: false, stopping: false };
+    const show = () => setJob({ ...state, results: [...state.results], lines: state.lines });
+    state.stop = async () => { state.stopping = true; show(); if (state.id) await api("job_stop", { id: state.id }).catch(() => {}); };
+    show(); setPicked({});
 
-    setProgress(100);
-    addLog(`${prefix}[+] Installation complete. ${total} item(s) processed.`);
-    setInstalling(false);
-    handleScan(true);
-  };
-
-  const handleApplyProfiles = (profileIds) => {
-    const selected = profiles.filter((p) => profileIds.includes(p.id));
-    const allItems = new Set();
-    for (const p of selected) {
-      [...p.languages, ...p.ides, ...p.frameworks, ...p.tools].forEach((i) =>
-        allItems.add(i)
-      );
+    for (const { id, keys } of steps) {
+      if (state.stopping) break;
+      state.machine = id; state.now = null;
+      let again = true;
+      while (again) {
+        again = false;
+        try {
+          state.id = await api("job_start", { target: target(id), action, keys, sudo: secrets.current[id]?.sudo || "" });
+          let from = 0, done = false, finished = new Set();
+          while (!done) {
+            const p = await api("job_poll", { id: state.id, from });
+            from = p.next; done = p.done && p.lines.length === 0;
+            for (const line of p.lines) {
+              const m = line.match(/^@@ (\w+) ?(\S*) ?(.*)$/);
+              if (!m) { state.lines = [...state.lines.slice(-4000), line]; continue; }
+              const [, what, key, why] = m;
+              if (what === "start") state.now = key;
+              else if (what === "ok" || what === "skip" || what === "fail") {
+                finished.add(key); state.now = null;
+                state.results.push({ machine: id, key, result: what, why });
+              } else if (what === "badsudo") again = true;
+              else if (what === "error") state.error = `${key} ${why}`;
+            }
+            show();
+            if (!done) await new Promise((r) => setTimeout(r, p.lines.length ? 120 : 350));
+          }
+          if (again) {
+            const value = await askSecret({ mode: "sudo", machine: nameOf(id), wrong: true });
+            if (value === null) { again = false; state.stopping = true; delete secrets.current[id].sudo; }
+            else secrets.current[id].sudo = value;
+          } else if (!state.stopping) {
+            // whatever was not reported did not happen
+            for (const spec of keys) {
+              const key = spec.split("@")[0];
+              if (!finished.has(key)) state.results.push({ machine: id, key, result: "fail", why: state.error || t("connectionLost") });
+            }
+          }
+        } catch (e) {
+          for (const spec of keys) state.results.push({ machine: id, key: spec.split("@")[0], result: "fail", why: e.message });
+        }
+      }
+      scan(id);
     }
-    addLog(`[~] Profile applied: ${allItems.size} items selected`);
-    setActiveTab("scan");
+    state.now = null; state.id = null; state.done = true; show();
   };
 
-  const getFilteredItems = () => {
-    if (!scanResult) return [];
-    if (activeTab === "scan") return scanResult.items;
-    if (activeTab === "tools") {
-      return scanResult.items.filter((i) => i.category === "tool" || i.category === "pkgmanager");
+  const retry = () => {
+    const steps = [];
+    for (const r of job.results.filter((r) => r.result === "fail")) {
+      const s = steps.find((s) => s.id === r.machine);
+      if (s) s.keys.push(r.key); else steps.push({ id: r.machine, keys: [r.key] });
     }
-    const categoryMap = {
-      languages: "language",
-      ides: "ide",
-      frameworks: "framework",
-    };
-    const cat = categoryMap[activeTab];
-    return cat ? scanResult.items.filter((i) => i.category === cat) : scanResult.items;
+    run(job.action, steps);
   };
 
-  // Detect missing package managers for alert banner
-  const getMissingPkgManagers = () => {
-    if (!scanResult) return [];
-    return scanResult.items
-      .filter((i) => i.category === "pkgmanager" && !i.installed)
-      .map((i) => i.name);
+  // ─── Machines ─────────────────────────────────────────────────
+  const saveMachine = async (host, previous) => {
+    const list = await api("host_save", { host, previous });
+    setHosts(list);
+    const label = host.label.trim() || host.host;
+    delete secrets.current[previous]; delete secrets.current[label];
+    setScans((s) => { const n = { ...s }; delete n[previous]; delete n[label]; return n; });
+    setPicked((p) => { const n = { ...p }; delete n[previous]; return n; });
+    setDialog(null); setCurrent(label); setView("software");
+    scan(label, list);
+  };
+  const forgetMachine = async (label) => {
+    setHosts(await api("host_delete", { label }));
+    delete secrets.current[label];
+    setScans((s) => { const n = { ...s }; delete n[label]; return n; });
+    setPicked((p) => { const n = { ...p }; delete n[label]; return n; });
+    setDialog(null); setCurrent(HERE); setView("software");
   };
 
-  const fallbackLabels = { scan: "System Scan", languages: "Languages", ides: "IDEs", frameworks: "Frameworks", tools: "Tools", profiles: "Profiles" };
+  const createShortcut = async () => {
+    try { const r = await api("shortcut"); setNotice(t({ "desktop-and-menu": "shortcutBoth", menu: "shortcutMenu", desktop: "shortcutDesktop" }[r])); }
+    catch (e) { setNotice(e.message); }
+  };
+
+  const state = scans[current] || {};
+  const data = state.data;
+  const busy = job && !job.done;
+  const machines = [HERE, ...hosts.map((h) => h.label)];
 
   return (
-    <div className="h-screen flex flex-col bg-cr-bg">
-      <TitleBar
-        lang={lang}
-        onToggleLang={setLang}
-        target={target}
-        onTargetChange={handleTargetChange}
-      />
-
-      {/* Header */}
-      <div className="px-6 pt-6 pb-4 border-b border-[rgba(255,255,255,0.08)]">
-        <div className="flex items-center gap-3 mb-1">
-          <span className="text-[22px] font-bold text-white tracking-wide">
-            CodeReady
-          </span>
-          <span className="text-[12px] bg-white/10 text-cr-muted px-2.5 py-0.5 rounded-full font-medium">
-            v2.2.0
-          </span>
-          {backendOnline === false && (
-            <span className="text-[11px] bg-cr-red/15 text-cr-red px-2.5 py-1 rounded-full font-medium">
-              Offline
-            </span>
-          )}
-          {target.type === "local" && backendOnline && (
-            <span className="text-[11px] bg-blue-500/15 text-blue-400 px-2.5 py-1 rounded-full font-medium">
-              localhost
-            </span>
-          )}
-          {target.type === "remote" && (
-            <span className="text-[11px] bg-cr-green/15 text-cr-green px-2.5 py-1 rounded-full font-medium">
-              SSH: {target.host?.label}
-            </span>
-          )}
-          {installing && (
-            <span className="text-[11px] bg-amber-500/15 text-amber-400 px-2.5 py-1 rounded-full font-medium flex items-center gap-1.5">
-              <span className="inline-block w-2.5 h-2.5 border-2 border-amber-400/50 border-t-amber-400 rounded-full animate-spin" />
-              Installing...
-            </span>
-          )}
+    <div className="app">
+      <nav className="rail">
+        <div className="brand"><img src="/icon.svg" alt="" width="30" height="30" /><span>CodeReady</span></div>
+        <div className="machines">
+          {machines.map((id) => {
+            const s = scans[id] || {};
+            const on = view !== "compare" && id === current;
+            return (
+              <div key={id} className={`machine${on ? " on" : ""}`}>
+                <button className="go" aria-current={on ? "page" : undefined} onClick={() => open(id)}>
+                  <b>{nameOf(id)}</b>
+                  <small>{s.loading ? t("scanning") : s.error ? t("scanFailed") : s.data ? `${t("ofCount", s.data.installed_count, s.data.total)} ${t("installedWord")}` : t("notScanned")}</small>
+                </button>
+                {id !== HERE && <button className="icon" title={t("edit")} aria-label={`${t("edit")}: ${id}`} onClick={() => setDialog({ kind: "machine", host: hosts.find((h) => h.label === id) })}><Pencil /></button>}
+              </div>
+            );
+          })}
+          <button className="quiet" onClick={() => setDialog({ kind: "machine" })}><Plus />{t("addMachine")}</button>
+          {hosts.length > 0 && <button className={`quiet${view === "compare" ? " on" : ""}`} onClick={() => setView("compare")}><Chevron />{t("compare")}</button>}
         </div>
-        <span className="text-[14px] text-cr-muted">{t("subtitle")}</span>
-      </div>
+        <div className="settings">
+          <button className="shortcut" onClick={createShortcut}>{t("shortcut")}</button>
+          <label>{t("theme")}<select value={theme} onChange={(e) => setTheme(e.target.value)}>{["system", "light", "dark"].map((v) => <option key={v} value={v}>{t(v)}</option>)}</select></label>
+          <label>{t("lang")}<select value={lang} onChange={(e) => setLang(e.target.value)}>{Object.entries(languages).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+          <small>{info?.version}</small>
+        </div>
+      </nav>
 
-      {/* Tab bar */}
-      <div className="flex border-b border-[rgba(255,255,255,0.08)] px-6">
-        {TABS.map((tab) => {
-          const label = t(`tabs.${tab}`);
-          const displayLabel = label.startsWith("tabs.") ? (fallbackLabels[tab] || tab) : label;
-          return (
-            <button
-              key={tab}
-              onClick={() => setActiveTab(tab)}
-              className={`px-5 py-3.5 text-[14px] font-medium transition border-b-2 ${
-                activeTab === tab
-                  ? "text-white border-white"
-                  : "text-cr-muted border-transparent hover:text-cr-text"
-              }`}
-            >
-              {displayLabel}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Main content */}
-      <div className="flex flex-1 overflow-hidden">
-        {activeTab === "profiles" ? (
-          <ProfilesView profiles={profiles} t={t} onApply={handleApplyProfiles} />
+      <main>
+        {offline ? <div className="message"><p>{t("offline")}</p></div> : view === "compare" ? (
+          <Compare t={t} machines={machines} nameOf={nameOf} scans={scans} picked={picked} pick={pick} pickMany={pickMany} scan={scan} busy={busy} />
         ) : (
-          <ScanView
-            items={getFilteredItems()}
-            t={t}
-            onInstall={handleInstall}
-            onRescan={() => handleScan(true)}
-            scanning={scanning}
-            installing={installing}
-            missingPkgManagers={getMissingPkgManagers()}
-          />
+          <>
+            <header className="top">
+              <div>
+                <h1>{nameOf(current)}</h1>
+                <p>{state.loading ? t("scanning") : data ? `${data.system}. ${t("ready", data.installed_count, data.total)}` : ""}</p>
+              </div>
+              <div className="tabs" role="tablist">
+                {["software", "profiles"].map((v) => <button key={v} role="tab" aria-selected={view === v} onClick={() => setView(v)}>{t(v)}</button>)}
+              </div>
+              <button className="btn" disabled={state.loading || busy} onClick={() => scan(current)}>{t("scanAgain")}</button>
+            </header>
+            {state.error && (
+              <div className="message bad" role="alert">
+                <b>{t("scanFailed")}</b>
+                {state.error === "needs-bash" ? <><p>{t("needsBash")}</p><code>brew install bash</code></> : <p>{state.error}</p>}
+                <button className="btn" onClick={() => scan(current)}>{t("tryAgain")}</button>
+              </div>
+            )}
+            {!data && state.loading && <div className="waiting" aria-busy="true">{Array.from({ length: 18 }, (_, i) => <i key={i} />)}</div>}
+            {data && view === "software" && <Checklist key={current} t={t} about={(i) => (lang === "tr" && trDesc[i.key]) || i.desc} data={data} versions={info?.versions || {}} picked={picked[current] || {}} pick={(k, on, v) => pick(current, k, on, v)} busy={busy} />}
+            {data && view === "profiles" && <Profiles t={t} lang={lang} profiles={info?.profiles || []} items={data.items} onPick={(keys) => { pickMany(current, keys); setView("software"); }} busy={busy} />}
+          </>
         )}
+        <Activity t={t} job={job} nameOf={nameOf} plan={plan} scans={scans} windows={info?.os === "windows"} hosts={hosts}
+          onInstall={() => run("install", plan.install)} onRemove={() => setDialog({ kind: "remove" })} onClear={clear} onRetry={retry} onClose={() => setJob(null)} />
+      </main>
 
-        <TerminalPanel
-          logs={logs}
-          t={t}
-          onClear={clearLogs}
-          progress={progress}
-        />
-      </div>
+      {dialog?.kind === "secret" && <SecretDialog t={t} {...dialog} onDone={closeSecret} />}
+      {dialog?.kind === "machine" && <MachineDialog t={t} host={dialog.host} user={info?.user} onSave={saveMachine} onForget={forgetMachine} onClose={() => setDialog(null)} />}
+      {dialog?.kind === "remove" && <RemoveDialog t={t} plan={plan.uninstall} scans={scans} nameOf={nameOf} onYes={() => run("uninstall", plan.uninstall)} onClose={() => setDialog(null)} />}
+      <div className="notice" role="status">{notice && <span>{notice}</span>}</div>
     </div>
   );
 }

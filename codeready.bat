@@ -1,15 +1,12 @@
 @echo off
-title CodeReady v2.1 - Developer Environment Setup
+title CodeReady
 net session >nul 2>&1
 if %errorLevel% neq 0 (
-    echo   [!] CodeReady requires Administrator privileges. Requesting elevation...
-    powershell -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+    echo   CodeReady needs administrator rights. Windows will ask for them now.
+    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
     exit /b
 )
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0codeready.ps1" %*
 echo.
-echo   Starting CodeReady v2.1...
-echo.
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0codeready.ps1"
-echo.
-echo   Press any key to exit...
+echo   Press any key to close.
 pause > nul

@@ -1,17 +1,11 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Core window controls for the custom title bar (close, minimize, maximize, drag).",
-  "windows": ["main"],
+  "description": "The main window. Everything else goes through the api command.",
+  "windows": [
+    "main"
+  ],
   "permissions": [
-    "core:default",
-    "core:window:allow-close",
-    "core:window:allow-minimize",
-    "core:window:allow-maximize",
-    "core:window:allow-unmaximize",
-    "core:window:allow-toggle-maximize",
-    "core:window:allow-start-dragging",
-    "core:window:allow-set-focus",
-    "core:webview:allow-internal-toggle-devtools"
+    "core:default"
   ]
 }
