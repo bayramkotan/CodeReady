@@ -21,4 +21,7 @@ Check "only these have no installer on Windows: Ada, COBOL, Objective-C, Huawei 
 Check "no script errors" (-not ($plan | Where-Object { $_ -match 'At .*:\d+ char|CategoryInfo' }))
 Run --install nonsense | Out-Null; Check "unknown key fails" ($LASTEXITCODE -eq 1)
 Run --nonsense | Out-Null; Check "unknown option is refused" ($LASTEXITCODE -eq 2)
-if ($fails) { "$fails failed."; exit 1 } else { "All good." }
+# exit 0 as well: otherwise the exit code of the last refused option remains
+if ($fails) { "$fails failed."; exit 1 }
+"All good."
+exit 0

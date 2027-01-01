@@ -14,7 +14,7 @@ done
 
 # --- One version everywhere ---
 v=$(./codeready.sh --version)
-check "codeready.ps1 version"   "$(sed -n 's/^\$script:Version = "\(.*\)"/\1/p' codeready.ps1)" "$v"
+check "codeready.ps1 version"   "$(sed -n 's/^\$script:Version = "\(.*\)".*/\1/p' codeready.ps1)" "$v"
 check "package.json version"    "$(sed -n 's/.*"version": "\(.*\)".*/\1/p' gui/package.json | head -1)" "$v"
 check "tauri.conf.json version" "$(sed -n 's/.*"version": "\(.*\)".*/\1/p' gui/src-tauri/tauri.conf.json | head -1)" "$v"
 check "Cargo.toml version"      "$(sed -n 's/^version = "\(.*\)"/\1/p' gui/src-tauri/Cargo.toml | head -1)" "$v"
